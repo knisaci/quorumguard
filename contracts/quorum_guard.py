@@ -50,6 +50,13 @@ class QuorumGuard(gl.Contract):
     last_result: str
 
     def __init__(self, consumer: Address, action: str, policy: str, url: str):
+        # Studio calldata can decode an Address argument as a big-endian integer.
+        if type(consumer) is int:
+            require(0 < consumer < (1 << 160), "invalid consumer address")
+            consumer = Address("0x" + format(consumer, "040x"))
+        elif isinstance(consumer, str) and not isinstance(consumer, Address):
+            consumer = Address(consumer)
+        require(isinstance(consumer, Address), "invalid consumer address")
         require(consumer != Address("0x0000000000000000000000000000000000000000"), "zero consumer")
         require(isinstance(action, str) and isinstance(policy, str) and 0 < len(action.strip()) <= 1000 and 0 < len(policy.strip()) <= 2000 and len(action) <= 1000 and len(policy) <= 2000, "invalid terms")
         require(valid_url(url), "commit-pinned GitHub raw URL required")
