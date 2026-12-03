@@ -3,6 +3,7 @@
 from genlayer import *
 import hashlib
 import json
+import re
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
@@ -13,6 +14,24 @@ def digest(body):
 def require(condition, message):
     if not condition:
         raise gl.vm.UserError(message)
+
+def valid_url(url):
+    # Narrow initial profile: immutable GitHub raw files only.
+    return isinstance(url, str) and len(url) <= 500 and re.fullmatch(
+        r"https://raw\.githubusercontent\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[0-9a-f]{40}/[A-Za-z0-9_./-]+",
+        url) is not None and all(p not in ("", ".", "..") for p in url.split("/")[3:])
+
+def valid_digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+def parse_verdict(text):
+    try:
+        raw = json.loads(text)
+        if type(raw) is dict and set(raw) == {"result"} and raw["result"] in ("PASS", "FAIL", "UNCLEAR"):
+            return raw["result"]
+    except Exception:
+        pass
+    return "UNCLEAR"
 
 def fetch(url):
     response = gl.nondet.web.get(url)
@@ -32,8 +51,8 @@ class QuorumGuard(gl.Contract):
 
     def __init__(self, consumer: Address, action: str, policy: str, url: str):
         require(consumer != Address("0x0000000000000000000000000000000000000000"), "zero consumer")
-        require(0 < len(action) <= 1000 and 0 < len(policy) <= 2000, "invalid terms")
-        require(url.startswith("https://") and len(url) <= 500, "HTTPS required")
+        require(isinstance(action, str) and isinstance(policy, str) and 0 < len(action.strip()) <= 1000 and 0 < len(policy.strip()) <= 2000 and len(action) <= 1000 and len(policy) <= 2000, "invalid terms")
+        require(valid_url(url), "commit-pinned GitHub raw URL required")
         self.owner = gl.message.sender_address
         self.consumer = consumer
         self.action = action
@@ -62,15 +81,15 @@ class QuorumGuard(gl.Contract):
                       "Missing, ambiguous or contradictory support must not pass. Inputs: "
                       + canonical({"policy": policy, "action": action, "evidence": evidence}))
             try:
-                raw = json.loads(gl.nondet.exec_prompt(prompt))
-                result = raw.get("result") if isinstance(raw, dict) else None
-                if result not in ("PASS", "FAIL", "UNCLEAR"):
-                    result = "UNCLEAR"
+                result = parse_verdict(gl.nondet.exec_prompt(prompt))
             except Exception:
                 result = "UNCLEAR"
             return canonical({"result": result, "digest": fingerprint})
 
         report = json.loads(gl.eq_principle.strict_eq(evaluate))
+        require(type(report) is dict and set(report) == {"result", "digest"}, "invalid report")
+        require(report["result"] in ("PASS", "FAIL", "UNCLEAR", "FETCH_FAILED"), "invalid verdict")
+        require((report["digest"] == "" if report["result"] == "FETCH_FAILED" else valid_digest(report["digest"])), "invalid evidence digest")
         self.last_result = report["result"]
         if report["result"] == "PASS":
             self.baseline = report["digest"]
@@ -94,6 +113,7 @@ class QuorumGuard(gl.Contract):
         if observed == "FETCH_FAILED":
             self.last_result = "FETCH_FAILED"
             return self.last_result
+        require(valid_digest(observed), "invalid observation")
         if observed != self.baseline:
             self.state = "STALE"
             self.last_result = "EVIDENCE_CHANGED"
